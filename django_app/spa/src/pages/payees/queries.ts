@@ -103,3 +103,13 @@ export function useCreatePayment() {
     onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: paymentKeys.all }), invalidateBalances(queryClient)]),
   })
 }
+
+export function useDeletePayment() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (id: string) => {
+      unwrap(await api.DELETE('/api/v1/payments/{id}/', { params: { path: { id } } }))
+    },
+    onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: paymentKeys.all }), invalidateBalances(queryClient)]),
+  })
+}
