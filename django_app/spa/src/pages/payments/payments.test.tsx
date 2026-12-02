@@ -1,7 +1,7 @@
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Payee, Payment } from '../../api/types'
 import { renderApp } from '../../test/render'
@@ -75,6 +75,33 @@ describe('payments list', () => {
 
     expect(await screen.findByText('No payments match that search')).toBeInTheDocument()
     expect(searched).toBe('pat')
+  })
+
+  it('deletes a duplicate payment only after confirming', async () => {
+    let rows = [payment(1), payment(2)]
+    const deleted: string[] = []
+    server.use(
+      http.get('*/api/v1/payments/', () => HttpResponse.json({ count: rows.length, next: null, previous: null, results: rows })),
+      http.delete('*/api/v1/payments/:id/', ({ params }) => {
+        deleted.push(String(params.id))
+        rows = rows.filter((row) => row.id !== params.id)
+        return new HttpResponse(null, { status: 204 })
+      }),
+    )
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const user = userEvent.setup()
+    renderApp('/payments')
+
+    const button = await screen.findByRole('button', { name: /Delete payment of £2\.50 from Pat Parent/ })
+    await user.click(button)
+    expect(deleted).toEqual([])
+
+    await user.click(button)
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining("£2.50 from Pat Parent"))
+    expect(await screen.findByText('Showing 1–1 of 1')).toBeInTheDocument()
+    expect(deleted).toEqual([payment(2).id])
+    expect(screen.queryByText('+£2.50')).not.toBeInTheDocument()
+    confirm.mockRestore()
   })
 })
 
