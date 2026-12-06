@@ -65,6 +65,17 @@ def calendar_event(event_id, title, wall_start: datetime, offset="+01:00", minut
     }
 
 
+def recent_lesson() -> datetime:
+    """A lesson two days ago: inside BOOKING_WAIT, so a missing booking is waited for."""
+    # At midday, so a two-hour lesson never runs past midnight whenever the tests run.
+    return (datetime.now(UTC) - timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)
+
+
+def booking(real_start: datetime, event_id="evt1", title="Sam - Tuition", minutes=60):
+    """Sam's calendar event for a lesson Zoom says started at `real_start`."""
+    return calendar_event(event_id, title, services.to_wall_clock(real_start).replace(second=0), offset="+00:00", minutes=minutes)
+
+
 def sign(body: bytes, timestamp: str | None = None, secret=SECRET):
     timestamp = timestamp or str(int(time.time()))
     digest = hmac.new(secret.encode(), f"v0:{timestamp}:{body.decode()}".encode(), hashlib.sha256).hexdigest()
@@ -157,10 +168,12 @@ class WebhookViewTests(APITestCase):
         self.assertEqual(resp.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(ZoomMeetingEvent.objects.exists())
 
+    @patch("calendar_integration.services.fetch_events", return_value=[booking(WINTER)])
     @patch("zoom_integration.autolog.parse_zoom_summary", return_value=NOTES)
     @patch("zoom_integration.services.fetch_summary", return_value="We did fractions.")
     @patch("zoom_integration.services.past_meeting", return_value=meeting(WINTER))
     def test_summary_event_logs_the_lesson(self, *_):
+        connect_google(self.user)
         with self.captureOnCommitCallbacks(execute=True):
             resp = self.post(self.summary_payload())
         self.assertEqual(resp.status_code, status.HTTP_204_NO_CONTENT)
@@ -208,6 +221,11 @@ class ProcessEventTests(APITestCase):
         self.user = make_user()
         connect_zoom(self.user)
         self.student = Student.objects.create(user=self.user, first_name="Sam", last_name="Smith", zoom_meeting_id="12345678901")
+        connect_google(self.user)
+        # Sam is booked for the WINTER lesson unless a test says otherwise.
+        patcher = patch("calendar_integration.services.fetch_events", return_value=[booking(WINTER)])
+        self.fetch_events = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def event(self, start=WINTER, uuid="uuid-1"):
         return ZoomMeetingEvent.objects.create(
@@ -215,7 +233,6 @@ class ProcessEventTests(APITestCase):
         )
 
     def test_uses_the_calendar_events_times_and_links_it(self, mock_meeting, *_):
-        connect_google(self.user)
         # Joined 3 minutes late and overran by 20: billing should follow the booking.
         mock_meeting.return_value = meeting(SUMMER_REAL + timedelta(minutes=3), minutes=77)
         booked = calendar_event("evt1", "Sam - Tuition", SUMMER_WALL)
@@ -230,27 +247,83 @@ class ProcessEventTests(APITestCase):
         self.assertEqual(session.calendar_html_link, "https://calendar.google.com/evt1")
         self.assertFalse(session.is_no_show)
 
-    def test_ignores_another_students_calendar_event(self, mock_meeting, *_):
-        connect_google(self.user)
-        mock_meeting.return_value = meeting(WINTER)
-        other = calendar_event("evt2", "Alex - Tuition", WINTER, offset="+00:00")
-        with patch("calendar_integration.services.fetch_events", return_value=[other]):
-            autolog.process_event(self.event().id)
-        self.assertIsNone(Session.objects.get().calendar_event_id)
-
-    def test_falls_back_to_zoom_times_as_wall_clock(self, mock_meeting, *_):
-        mock_meeting.return_value = meeting(SUMMER_REAL, minutes=50)
-        autolog.process_event(self.event(SUMMER_REAL).id)
+    def test_two_hour_lesson_that_ran_late_is_billed_as_booked(self, mock_meeting, *_):
+        # Booked 16:00-18:00; Zoom says 16:02-18:03.
+        self.fetch_events.return_value = [booking(WINTER, minutes=120)]
+        mock_meeting.return_value = meeting(WINTER + timedelta(minutes=2), minutes=121)
+        self.assertEqual(autolog.process_event(self.event().id), "logged")
         session = Session.objects.get()
-        self.assertEqual(session.session_start_time, SUMMER_WALL)
-        self.assertEqual(session.session_end_time, SUMMER_WALL + timedelta(minutes=50))
+        self.assertEqual((session.session_start_time, session.session_end_time), (WINTER, WINTER + timedelta(hours=2)))
 
-    def test_calendar_outage_falls_back_to_zoom_times(self, mock_meeting, *_):
-        connect_google(self.user)
+    def test_ignores_another_students_calendar_event(self, mock_meeting, *_):
+        lesson = recent_lesson()
+        mock_meeting.return_value = meeting(lesson)
+        self.fetch_events.return_value = [booking(lesson, event_id="evt2", title="Alex - Tuition")]
+        self.assertEqual(autolog.process_event(self.event(lesson).id), "unbooked")
+        self.assertFalse(Session.objects.exists())
+
+    def test_never_logs_at_zoom_times_without_a_booking(self, mock_meeting, *_):
+        self.fetch_events.return_value = []
+        lesson = recent_lesson()
+        mock_meeting.return_value = meeting(lesson, minutes=50)
+        event = self.event(lesson)
+        self.assertEqual(autolog.process_event(event.id), "unbooked")
+        self.assertFalse(Session.objects.exists())
+        event.refresh_from_db()
+        # Waiting for a booking doesn't use up the attempts kept for Zoom errors.
+        self.assertEqual((event.status, event.attempts, event.last_error), ("pending", 0, autolog.NO_BOOKING_MESSAGE))
+
+    def test_logs_once_the_booking_is_added_after_the_lesson(self, mock_meeting, *_):
+        self.fetch_events.return_value = []
+        lesson = recent_lesson()
+        mock_meeting.return_value = meeting(lesson + timedelta(minutes=2), minutes=121)
+        event = self.event(lesson + timedelta(minutes=2))
+        self.assertEqual(autolog.process_event(event.id), "unbooked")
+
+        self.fetch_events.return_value = [booking(lesson, minutes=120)]
+        self.assertEqual(autolog.process_event(event.id), "logged")
+        session = Session.objects.get()
+        wall = services.to_wall_clock(lesson)
+        self.assertEqual((session.session_start_time, session.session_end_time), (wall, wall + timedelta(hours=2)))
+        self.assertEqual(session.calendar_event_id, "evt1")
+
+    def test_without_google_connected_the_lesson_waits(self, mock_meeting, *_):
+        GoogleCalendarToken.objects.all().delete()
+        lesson = recent_lesson()
+        mock_meeting.return_value = meeting(lesson)
+        event = self.event(lesson)
+        self.assertEqual(autolog.process_event(event.id), "unbooked")
+        event.refresh_from_db()
+        self.assertEqual(event.last_error, autolog.NO_GOOGLE_MESSAGE)
+        self.assertFalse(Session.objects.exists())
+
+    def test_gives_up_on_a_lesson_never_booked(self, mock_meeting, *_):
+        self.fetch_events.return_value = []
+        long_ago = datetime.now(UTC) - autolog.BOOKING_WAIT - timedelta(days=1)
+        mock_meeting.return_value = meeting(long_ago)
+        event = self.event(long_ago)
+        self.assertEqual(autolog.process_event(event.id), "failed")
+        event.refresh_from_db()
+        self.assertEqual(event.status, "failed")
+
+    def test_calendar_outage_retries_instead_of_using_zoom_times(self, mock_meeting, *_):
         mock_meeting.return_value = meeting(WINTER)
-        with patch("calendar_integration.services.fetch_events", side_effect=RuntimeError("Google down")):
-            self.assertEqual(autolog.process_event(self.event().id), "logged")
-        self.assertEqual(Session.objects.get().session_start_time, WINTER)
+        self.fetch_events.side_effect = RuntimeError("Google down")
+        event = self.event()
+        self.assertEqual(autolog.process_event(event.id), "waiting")
+        self.assertFalse(Session.objects.exists())
+        event.refresh_from_db()
+        self.assertEqual(event.attempts, 1)
+
+    def test_fills_a_hand_logged_session_even_without_a_booking(self, mock_meeting, *_):
+        self.fetch_events.return_value = []
+        mock_meeting.return_value = meeting(WINTER + timedelta(minutes=4))
+        existing = Session.objects.create(
+            user=self.user, student=self.student, session_date=WINTER, session_start_time=WINTER, session_end_time=WINTER + timedelta(hours=1)
+        )
+        self.assertEqual(autolog.process_event(self.event().id), "notes_filled")
+        existing.refresh_from_db()
+        self.assertEqual((existing.work_covered, existing.session_start_time), ("Fractions", WINTER))
 
     def test_no_show_is_logged_without_notes(self, mock_meeting, mock_summary, mock_parse):
         mock_meeting.return_value = meeting(WINTER, minutes=12, participants=1)
@@ -306,7 +379,6 @@ class ProcessEventTests(APITestCase):
         self.assertIsNone(existing.work_covered)
 
     def test_matches_an_existing_session_by_its_calendar_event(self, mock_meeting, *_):
-        connect_google(self.user)
         mock_meeting.return_value = meeting(WINTER)
         # Logged by hand at a corrected time, but linked to the same booking.
         existing = Session.objects.create(
@@ -331,6 +403,7 @@ class ProcessEventTests(APITestCase):
     def test_waits_for_a_summary_that_isnt_ready(self, mock_meeting, mock_summary, _parse):
         just_now = datetime.now(UTC) - timedelta(minutes=70)
         mock_meeting.return_value = meeting(just_now)
+        self.fetch_events.return_value = [booking(just_now)]
         mock_summary.side_effect = services.NotFoundError("not yet")
         event = self.event(just_now)
         self.assertEqual(autolog.process_event(event.id), "waiting")
@@ -392,7 +465,17 @@ class SweepTests(APITestCase):
         connect_zoom(self.user)
         self.client.force_authenticate(self.user)
         self.student = Student.objects.create(user=self.user, first_name="Sam", last_name="Smith", zoom_meeting_id="123 4567 8901")
-        self.recent = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+        self.recent = recent_lesson()
+        connect_google(self.user)
+        # Every lesson Zoom held is booked unless a test says otherwise.
+        self.booked_starts = None
+        patcher = patch("calendar_integration.services.fetch_events", side_effect=self._bookings)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _bookings(self, user, time_min, time_max):
+        starts = self.booked_starts if self.booked_starts is not None else [self.recent, self.recent - timedelta(days=1)]
+        return [booking(start, event_id=f"evt-{index}") for index, start in enumerate(starts) if time_min <= start <= time_max]
 
     def test_logs_recent_lessons_and_skips_old_ones(self, mock_instances, mock_meeting, *_):
         mock_instances.return_value = [
@@ -412,7 +495,9 @@ class SweepTests(APITestCase):
                 "notes_filled": 0,
                 "linked": 0,
                 "waiting": 0,
+                "unbooked": 0,
                 "failed": 0,
+                "rebooked": 0,
                 "sessions": [
                     {"session_id": str(session.id), "student_name": "Sam Smith", "start": iso(session.session_start_time), "outcome": "no_show"}
                 ],
@@ -429,7 +514,8 @@ class SweepTests(APITestCase):
         self.client.post("/api/v1/zoom/sweep")
         resp = self.client.post("/api/v1/zoom/sweep")
         self.assertEqual(
-            resp.json(), {"logged": 0, "no_shows": 0, "notes_filled": 0, "linked": 0, "waiting": 0, "failed": 0, "sessions": []}
+            resp.json(),
+            {"logged": 0, "no_shows": 0, "notes_filled": 0, "linked": 0, "waiting": 0, "unbooked": 0, "failed": 0, "rebooked": 0, "sessions": []},
         )
         self.assertEqual(Session.objects.count(), 1)
 
@@ -468,6 +554,73 @@ class SweepTests(APITestCase):
         self.assertEqual((body["logged"], body["linked"]), (1, 1))
         self.assertEqual([item["outcome"] for item in body["sessions"]], ["logged", "linked"])
         self.assertEqual(body["sessions"][1]["session_id"], str(existing.id))
+
+    def test_a_lesson_booked_after_it_happened_is_logged_on_the_next_check(self, mock_instances, mock_meeting, *_):
+        mock_instances.return_value = [{"uuid": "recent", "start_time": iso(self.recent + timedelta(minutes=2))}]
+        mock_meeting.return_value = meeting(self.recent + timedelta(minutes=2), minutes=121)
+        self.booked_starts = []
+        body = self.client.post("/api/v1/zoom/sweep").json()
+        self.assertEqual((body["logged"], body["unbooked"]), (0, 1))
+        self.assertFalse(Session.objects.exists())
+
+        self.booked_starts = [self.recent]
+        body = self.client.post("/api/v1/zoom/sweep").json()
+        self.assertEqual((body["logged"], body["unbooked"]), (1, 0))
+        session = Session.objects.get()
+        self.assertEqual(session.session_start_time, services.to_wall_clock(self.recent))
+        self.assertEqual(session.calendar_event_id, "evt-0")
+
+    def _zoom_timed_session(self, real_start, uuid="old"):
+        """A session logged before this change: at Zoom's times, with no booking linked."""
+        wall = services.to_wall_clock(real_start)
+        session = Session.objects.create(
+            user=self.user, student=self.student, session_date=wall, session_start_time=wall, session_end_time=wall + timedelta(minutes=121)
+        )
+        ZoomMeetingEvent.objects.create(
+            user=self.user,
+            student=self.student,
+            session=session,
+            meeting_id="12345678901",
+            meeting_uuid=uuid,
+            start_time=real_start,
+            source="webhook",
+            status="done",
+            outcome="logged",
+        )
+        return session
+
+    def test_moves_a_session_logged_at_zoom_times_onto_its_booking(self, mock_instances, *_):
+        mock_instances.return_value = []
+        session = self._zoom_timed_session(self.recent + timedelta(minutes=2))
+        body = self.client.post("/api/v1/zoom/sweep").json()
+        self.assertEqual(body["rebooked"], 1)
+        self.assertEqual(body["sessions"][0]["session_id"], str(session.id))
+        session.refresh_from_db()
+        wall = services.to_wall_clock(self.recent)
+        self.assertEqual((session.session_start_time, session.session_end_time), (wall, wall + timedelta(hours=1)))
+        self.assertEqual(session.calendar_event_id, "evt-0")
+
+        self.assertEqual(self.client.post("/api/v1/zoom/sweep").json()["rebooked"], 0)
+
+    def test_leaves_a_session_whose_times_were_changed_by_hand(self, mock_instances, *_):
+        mock_instances.return_value = []
+        session = self._zoom_timed_session(self.recent + timedelta(minutes=2))
+        session.session_start_time = services.to_wall_clock(self.recent) + timedelta(minutes=15)
+        session.save()
+        self.assertEqual(self.client.post("/api/v1/zoom/sweep").json()["rebooked"], 0)
+        session.refresh_from_db()
+        self.assertIsNone(session.calendar_event_id)
+
+    def test_leaves_a_session_whose_booking_is_logged_elsewhere(self, mock_instances, *_):
+        mock_instances.return_value = []
+        session = self._zoom_timed_session(self.recent + timedelta(minutes=2))
+        wall = services.to_wall_clock(self.recent)
+        Session.objects.create(
+            user=self.user, student=self.student, session_date=wall, session_start_time=wall, session_end_time=wall, calendar_event_id="evt-0"
+        )
+        self.assertEqual(self.client.post("/api/v1/zoom/sweep").json()["rebooked"], 0)
+        session.refresh_from_db()
+        self.assertIsNone(session.calendar_event_id)
 
     def test_skips_a_meeting_id_zoom_doesnt_know(self, mock_instances, *_):
         mock_instances.side_effect = services.NotFoundError("no such meeting")

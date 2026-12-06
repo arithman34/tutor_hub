@@ -1506,8 +1506,12 @@ export interface components {
             linked: number;
             /** @description Lessons Zoom hasn't finished with yet; tried again next time. */
             waiting: number;
-            /** @description Lessons given up on after repeated errors. */
+            /** @description Lessons held on Zoom with no matching Google Calendar event yet; logged once one is added. */
+            unbooked: number;
+            /** @description Lessons given up on after repeated errors, or with no booking for two weeks. */
             failed: number;
+            /** @description Sessions logged earlier at Zoom's times, moved onto their Google Calendar event's times. */
+            rebooked: number;
             /** @description The sessions this run logged or changed, newest first. */
             sessions: components["schemas"]["SweptSession"][];
         };

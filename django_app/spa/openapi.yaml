@@ -2896,9 +2896,18 @@ components:
         waiting:
           type: integer
           description: Lessons Zoom hasn't finished with yet; tried again next time.
+        unbooked:
+          type: integer
+          description: Lessons held on Zoom with no matching Google Calendar event
+            yet; logged once one is added.
         failed:
           type: integer
-          description: Lessons given up on after repeated errors.
+          description: Lessons given up on after repeated errors, or with no booking
+            for two weeks.
+        rebooked:
+          type: integer
+          description: Sessions logged earlier at Zoom's times, moved onto their Google
+            Calendar event's times.
         sessions:
           type: array
           items:
@@ -2910,7 +2919,9 @@ components:
       - logged
       - no_shows
       - notes_filled
+      - rebooked
       - sessions
+      - unbooked
       - waiting
     SweptSession:
       type: object

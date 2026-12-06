@@ -21,6 +21,9 @@ function describeSweep(result: SweepResult) {
   if (result.notes_filled) parts.push(`filled notes on ${plural(result.notes_filled, 'session')}`)
   if (result.linked) parts.push(`matched ${plural(result.linked, 'session')} you'd already written notes for`)
   if (result.waiting) parts.push(`${plural(result.waiting, 'lesson')} still waiting for Zoom`)
+  if (result.rebooked) parts.push(`moved ${plural(result.rebooked, 'session')} onto the Google Calendar times`)
+  if (result.unbooked)
+    parts.push(`${plural(result.unbooked, 'lesson')} not logged yet because there's no matching Google Calendar event (add it, then check again)`)
   if (result.failed) parts.push(`${plural(result.failed, 'lesson')} couldn't be logged`)
   return parts.length ? `Zoom: ${parts.join(', ')}.` : 'Zoom: nothing new to log.'
 }
