@@ -1,11 +1,18 @@
+from datetime import datetime, timezone
 from io import StringIO
 
 from django.core.management import CommandError, call_command
+from django.db.models import Min
 from django.test import TestCase, override_settings
 
+from accounts.demo import months_ago
 from accounts.models import User
 from students.models import Student
 from tutoring_sessions.models import Session
+
+
+def earliest_session_date():
+    return Session.objects.aggregate(first=Min("session_start_time"))["first"].date()
 
 
 def seed(**options):
@@ -24,10 +31,17 @@ class SeedDemoTests(TestCase):
         self.assertIn("Try the demo", output)
 
     def test_months_sets_how_far_back_the_history_goes(self):
+        # Compare start dates, not session counts: holidays make how many
+        # lessons fall in a window depend on the time of year.
+        today = datetime.now(timezone.utc).date()
         seed(months=3)
         short = Session.objects.count()
+        self.assertGreaterEqual(earliest_session_date(), months_ago(today, 3))
+
         seed(months=24)
-        self.assertGreater(Session.objects.count(), short * 3)
+        self.assertGreater(Session.objects.count(), short)
+        # The longest-standing demo students joined 12 months ago.
+        self.assertLess(earliest_session_date(), months_ago(today, 11))
 
     @override_settings(DEBUG=True)
     def test_password_allows_a_local_password_login(self):

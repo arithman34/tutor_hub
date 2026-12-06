@@ -6,9 +6,10 @@ processed into a Session:
 - Attendance comes from the meeting's participant count. Only the host there
   means a no-show, which is logged (and billed, like a hand-logged no-show)
   with no notes.
-- Times come from the matching Google Calendar event, so the payee is billed
-  for the booked lesson rather than however long the call ran. Zoom's own
-  times are the fallback.
+- Times only ever come from the matching Google Calendar event, so the payee
+  is billed for the booked lesson rather than however long the call ran. Zoom's
+  times are used to find that event, never saved. A lesson with no event yet
+  waits (without using up its attempts) until one is added, for BOOKING_WAIT.
 - A session that's already logged is only filled in: empty notes get the
   summary's, and nothing the tutor wrote or set is overwritten.
 """
@@ -36,12 +37,27 @@ logger = logging.getLogger(__name__)
 SUMMARY_WAIT = timedelta(hours=2)
 MAX_ATTEMPTS = 8
 SWEEP_DAYS = 7
+# How long a held lesson waits for its Google Calendar event to be added before
+# it's given up on (and has to be logged by hand).
+BOOKING_WAIT = timedelta(days=14)
 
 NOTE_FIELDS = ("work_covered", "student_actions", "tutor_actions", "next_lesson_focus", "topic_tags")
 
 
 class NotReady(Exception):
     """Zoom hasn't finished with the meeting yet. Try again later."""
+
+
+class NoBooking(Exception):
+    """No Google Calendar event matches the lesson yet, so there are no times to
+    log it at. Try again later without counting it as a failed attempt."""
+
+
+NO_BOOKING_MESSAGE = (
+    "No Google Calendar event matches this lesson yet. Add it to the Tutoring calendar "
+    "and it's logged the next time Zoom is checked."
+)
+NO_GOOGLE_MESSAGE = "Google Calendar isn't connected, so there are no booked times to log this lesson at."
 
 
 # --- Dispatch ---------------------------------------------------------------
@@ -71,8 +87,8 @@ def _process_in_thread(event_id) -> None:
 
 def process_event(event_id) -> str | None:
     """Log one pending event as a Session. Returns its Outcome ("logged",
-    "no_show", "notes_filled" or "linked"), "waiting" or "failed", or None if it
-    wasn't pending (or another worker has it)."""
+    "no_show", "notes_filled" or "linked"), "waiting", "unbooked" or "failed",
+    or None if it wasn't pending (or another worker has it)."""
     with transaction.atomic():
         event = (
             ZoomMeetingEvent.objects.select_for_update(skip_locked=True)
@@ -85,6 +101,8 @@ def process_event(event_id) -> str | None:
         try:
             with transaction.atomic():
                 outcome = _log(event)
+        except NoBooking as exc:
+            outcome = _wait_for_booking(event, str(exc))
         except NotReady as exc:
             outcome = _retry_later(event, str(exc))
         except Exception as exc:
@@ -101,6 +119,14 @@ def _retry_later(event: ZoomMeetingEvent, error: str) -> str:
         event.status = ZoomMeetingEvent.Status.FAILED
         return "failed"
     return "waiting"
+
+
+def _wait_for_booking(event: ZoomMeetingEvent, error: str) -> str:
+    event.last_error = error
+    if event.start_time and datetime.now(timezone.utc) - event.start_time > BOOKING_WAIT:
+        event.status = ZoomMeetingEvent.Status.FAILED
+        return "failed"
+    return "unbooked"
 
 
 def _log(event: ZoomMeetingEvent) -> str:
@@ -123,6 +149,14 @@ def _log(event: ZoomMeetingEvent) -> str:
     participants = details.get("participants_count")
     no_show = participants is not None and participants <= 1
 
+    # Zoom's times only find the booking (and any session already logged for
+    # it). They're never saved: a lesson that ran 16:02-18:03 is billed 16:00-18:00.
+    wall_start = services.to_wall_clock(real_start)
+    booked = find_calendar_event(user, student, real_start, wall_start)
+    session = find_session(user, student, booked, booked["start"] if booked else wall_start)
+    if session is None and booked is None:
+        raise NoBooking(NO_BOOKING_MESSAGE if _google_connected(user) else NO_GOOGLE_MESSAGE)
+
     summary = None
     if not no_show:
         try:
@@ -132,10 +166,6 @@ def _log(event: ZoomMeetingEvent) -> str:
                 raise NotReady(str(exc)) from exc
             # Long enough that it isn't coming (summaries off for that meeting).
             # The lesson still happened, so log it without notes.
-
-    wall_start, wall_end = services.to_wall_clock(real_start), services.to_wall_clock(real_end)
-    booked = find_calendar_event(user, student, real_start, wall_start)
-    session = find_session(user, student, booked, booked["start"] if booked else wall_start)
 
     notes = None
     if summary and not no_show and (session is None or (not session.is_no_show and not has_notes(session))):
@@ -154,13 +184,12 @@ def _log(event: ZoomMeetingEvent) -> str:
         session.save()
         outcome = ZoomMeetingEvent.Outcome.NOTES_FILLED if notes else ZoomMeetingEvent.Outcome.LINKED
     else:
-        start, end = (booked["start"], booked["end"]) if booked else (wall_start, wall_end)
         session = Session(
             user=user,
             student=student,
-            session_date=start,
-            session_start_time=start,
-            session_end_time=end,
+            session_date=booked["start"],
+            session_start_time=booked["start"],
+            session_end_time=booked["end"],
             is_no_show=no_show,
             zoom_meeting_uuid=event.meeting_uuid,
             zoom_summary_raw=summary,
@@ -201,19 +230,33 @@ def _names(student) -> set[str]:
     return {f"{student.first_name} {student.last_name}", student.first_name}
 
 
-def find_calendar_event(user, student, real_start: datetime, wall_start: datetime) -> dict | None:
+CALENDAR_WINDOW = services.MATCH_TOLERANCE + timedelta(minutes=30)
+
+
+def _google_connected(user) -> bool:
+    token = GoogleCalendarToken.objects.filter(user=user).first()
+    return bool(token and token.is_connected)
+
+
+def _fetch_calendar(user, time_min: datetime, time_max: datetime) -> list[dict]:
+    """The Tutoring calendar's events in the window. Raises NotReady if Google
+    can't be reached, so the lesson is retried rather than logged without times."""
+    try:
+        return calendar.fetch_events(user, time_min, time_max)
+    except Exception as exc:
+        logger.warning("Couldn't read Google Calendar to match a Zoom lesson for user %s", user.id, exc_info=True)
+        raise NotReady(f"Couldn't read Google Calendar: {exc}") from exc
+
+
+def find_calendar_event(user, student, real_start: datetime, wall_start: datetime, events: list[dict] | None = None) -> dict | None:
     """The student's Tutoring calendar event closest to the meeting, if within
     MATCH_TOLERANCE, as {event_id, recurring_id, html_link, start, end} with
-    wall-clock times. None if Google isn't connected or can't be reached."""
-    token = GoogleCalendarToken.objects.filter(user=user).first()
-    if not token or not token.is_connected:
-        return None
-    window = services.MATCH_TOLERANCE + timedelta(minutes=30)
-    try:
-        events = calendar.fetch_events(user, real_start - window, real_start + window)
-    except Exception:
-        logger.warning("Couldn't read Google Calendar to match a Zoom lesson for user %s", user.id, exc_info=True)
-        return None
+    wall-clock times. None if Google isn't connected or has no such event.
+    Pass `events` to match against ones already fetched."""
+    if events is None:
+        if not _google_connected(user):
+            return None
+        events = _fetch_calendar(user, real_start - CALENDAR_WINDOW, real_start + CALENDAR_WINDOW)
 
     names = _names(student)
     best, best_gap = None, None
@@ -291,7 +334,7 @@ def sweep(user, days: int = SWEEP_DAYS) -> dict:
                 },
             )
 
-    counts = {"logged": 0, "no_shows": 0, "notes_filled": 0, "linked": 0, "waiting": 0, "failed": 0}
+    counts = {"logged": 0, "no_shows": 0, "notes_filled": 0, "linked": 0, "waiting": 0, "unbooked": 0, "failed": 0, "rebooked": 0}
     count_key = {"no_show": "no_shows"}
     done = []
     pending = ZoomMeetingEvent.objects.filter(user=user, status=ZoomMeetingEvent.Status.PENDING).values_list("id", flat=True)
@@ -301,6 +344,10 @@ def sweep(user, days: int = SWEEP_DAYS) -> dict:
             counts[count_key.get(outcome, outcome)] += 1
         if outcome in ZoomMeetingEvent.Outcome.values:
             done.append(event_id)
+
+    rebooked = rebook_sessions(user)
+    counts["rebooked"] = len(rebooked)
+    done.extend(rebooked)
 
     events = ZoomMeetingEvent.objects.filter(id__in=done, session__isnull=False).select_related("session", "student")
     sessions = [
@@ -313,3 +360,48 @@ def sweep(user, days: int = SWEEP_DAYS) -> dict:
         for event in sorted(events, key=lambda e: e.session.session_start_time, reverse=True)
     ]
     return {**counts, "sessions": sessions}
+
+
+def rebook_sessions(user) -> list:
+    """Move sessions this integration logged at Zoom's times (before it waited
+    for a booking, or before the booking was added) onto their Google Calendar
+    event's times, and link them to it. A session whose times were since
+    changed by hand is left alone. Returns the ids of the events whose session moved."""
+    candidates = [
+        event
+        for event in ZoomMeetingEvent.objects.filter(
+            user=user,
+            status=ZoomMeetingEvent.Status.DONE,
+            outcome__in=[ZoomMeetingEvent.Outcome.LOGGED, ZoomMeetingEvent.Outcome.NO_SHOW],
+            # A cleared session leaves its event with no session: nothing to move.
+            session__isnull=False,
+            session__calendar_event_id__isnull=True,
+            start_time__isnull=False,
+        ).select_related("session", "student")
+        if event.session.session_start_time == services.to_wall_clock(event.start_time)
+    ]
+    if not candidates or not _google_connected(user):
+        return []
+
+    starts = [event.start_time for event in candidates]
+    try:
+        events = _fetch_calendar(user, min(starts) - CALENDAR_WINDOW, max(starts) + CALENDAR_WINDOW)
+    except NotReady:
+        return []
+
+    taken = set(Session.objects.filter(user=user, calendar_event_id__isnull=False).values_list("calendar_event_id", flat=True))
+    moved = []
+    for event in candidates:
+        session = event.session
+        booked = find_calendar_event(user, event.student, event.start_time, session.session_start_time, events=events)
+        # A booking already logged as another session (say, by hand) isn't this one's to take.
+        if not booked or booked["event_id"] in taken:
+            continue
+        session.session_date = booked["start"]
+        session.session_start_time = booked["start"]
+        session.session_end_time = booked["end"]
+        _link_calendar(session, booked)
+        session.save()
+        taken.add(booked["event_id"])
+        moved.append(event.id)
+    return moved
