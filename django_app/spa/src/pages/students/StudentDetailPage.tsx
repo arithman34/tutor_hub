@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
-import { Link, useNavigate, useParams } from 'react-router'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 
 import { ApiError } from '../../api/client'
 import type { Student } from '../../api/types'
@@ -9,7 +9,7 @@ import { applyServerErrors } from '../../components/formHelpers'
 import { ErrorMessage, Loading, PageHeader, StatusBadge, buttonDanger, buttonPrimary, buttonSecondary } from '../../components/ui'
 import { formatDate } from '../../format'
 import { StudentFields } from './StudentFields'
-import { useDeleteStudent, useRecentSessions, useStudent, useToggleActive, useUpdateStudent } from './queries'
+import { STUDENT_SESSIONS_PAGE_SIZE, useDeleteStudent, useStudent, useStudentSessions, useToggleActive, useUpdateStudent } from './queries'
 import { fromStudent, studentFormFields, studentFormSchema, toRequest, type StudentFormValues } from './studentForm'
 
 export function StudentDetailPage() {
@@ -37,7 +37,10 @@ function StudentDetail({ student }: { student: Student }) {
   const update = useUpdateStudent(student.id)
   const toggle = useToggleActive(student.id)
   const remove = useDeleteStudent(student.id)
-  const sessions = useRecentSessions(student.id)
+  // The sessions page lives in the URL, so reload and back keep it.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const page = Math.max(1, Number(searchParams.get('page')) || 1)
+  const sessions = useStudentSessions(student.id, page)
   const [formError, setFormError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
   const form = useForm<StudentFormValues>({ resolver: zodResolver(studentFormSchema), defaultValues: fromStudent(student) })
@@ -54,6 +57,13 @@ function StudentDetail({ student }: { student: Student }) {
       onError: (error) => setFormError(applyServerErrors(error, form.setError, studentFormFields)),
     })
   })
+
+  function goToPage(next: number) {
+    const params = new URLSearchParams(searchParams)
+    if (next > 1) params.set('page', String(next))
+    else params.delete('page')
+    setSearchParams(params)
+  }
 
   function handleDelete() {
     if (!window.confirm(`Delete ${student.first_name} ${student.last_name}? This also deletes their sessions and can't be undone.`)) return
@@ -106,7 +116,10 @@ function StudentDetail({ student }: { student: Student }) {
 
         <section className="card lg:col-span-2">
           <div className="card-header">
-            <h2 className="section-title">Recent sessions</h2>
+            <h2 className="section-title">
+              Sessions
+              {sessions.data && sessions.data.count > 0 && <span className="ml-2 text-sm font-normal muted">{sessions.data.count}</span>}
+            </h2>
             <Link to={`/sessions/new?student_id=${student.id}`} className={`${buttonPrimary} py-1.5`}>
               Log session
             </Link>
@@ -139,15 +152,40 @@ function StudentDetail({ student }: { student: Student }) {
                 {sessions.data.results.length === 0 && (
                   <tr>
                     <td colSpan={3} className="empty">
-                      No sessions yet
+                      {sessions.data.count === 0 ? 'No sessions yet' : 'No sessions on this page'}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           )}
+          {sessions.data && (sessions.data.count > STUDENT_SESSIONS_PAGE_SIZE || page > 1) && (
+            <SessionPager page={page} count={sessions.data.count} busy={sessions.isFetching} onChange={goToPage} />
+          )}
         </section>
       </div>
     </div>
+  )
+}
+
+function SessionPager({ page, count, busy, onChange }: { page: number; count: number; busy: boolean; onChange: (page: number) => void }) {
+  const totalPages = Math.max(1, Math.ceil(count / STUDENT_SESSIONS_PAGE_SIZE))
+  const first = (page - 1) * STUDENT_SESSIONS_PAGE_SIZE + 1
+  const last = Math.min(page * STUDENT_SESSIONS_PAGE_SIZE, count)
+  return (
+    <nav aria-label="Session pages" className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-5 py-3 dark:border-white/5">
+      <p className="text-sm muted">{first <= count ? `Showing ${first}–${last} of ${count}` : `${count} sessions in total`}</p>
+      <div className="flex items-center gap-2">
+        <button type="button" disabled={busy || page <= 1} onClick={() => onChange(Math.min(page - 1, totalPages))} className={buttonSecondary}>
+          Newer
+        </button>
+        <span className="px-2 text-sm muted">
+          Page {page} of {totalPages}
+        </span>
+        <button type="button" disabled={busy || page >= totalPages} onClick={() => onChange(page + 1)} className={buttonSecondary}>
+          Older
+        </button>
+      </div>
+    </nav>
   )
 }
