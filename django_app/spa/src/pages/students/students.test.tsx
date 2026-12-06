@@ -178,7 +178,7 @@ describe('adding a student', () => {
 })
 
 describe('student page', () => {
-  it('shows the student and their recent sessions', async () => {
+  it('shows the student and their sessions', async () => {
     let askedFor: URLSearchParams | null = null
     server.use(
       http.get('*/api/v1/sessions/', ({ request }) => {
@@ -199,7 +199,51 @@ describe('student page', () => {
     expect(screen.getByText('60 min')).toBeInTheDocument()
     expect(screen.getByText('No-show')).toBeInTheDocument()
     expect(askedFor!.get('student')).toBe(sam.id)
+    expect(askedFor!.get('offset')).toBe('0')
     expect(screen.getByRole('link', { name: 'Log session' })).toHaveAttribute('href', `/sessions/new?student_id=${sam.id}`)
+    // Everything fits on one page, so there's nothing to page through.
+    expect(screen.queryByRole('navigation', { name: 'Session pages' })).not.toBeInTheDocument()
+  })
+
+  it('pages through every session, not just the latest', async () => {
+    const offsets: string[] = []
+    server.use(
+      http.get('*/api/v1/sessions/', ({ request }) => {
+        const offset = new URL(request.url).searchParams.get('offset') ?? '0'
+        offsets.push(offset)
+        const results =
+          offset === '0'
+            ? [makeSession()]
+            : [makeSession({ id: '66666666-6666-4666-8666-666666666666', session_date: '2025-09-04T16:00:00Z', minutes: 45 })]
+        return HttpResponse.json({ count: 12, next: null, previous: null, results })
+      }),
+    )
+    const user = userEvent.setup()
+    renderApp(`/students/${sam.id}`)
+
+    const pager = await screen.findByRole('navigation', { name: 'Session pages' })
+    expect(within(pager).getByText('Showing 1–10 of 12')).toBeInTheDocument()
+    expect(within(pager).getByRole('button', { name: 'Newer' })).toBeDisabled()
+
+    await user.click(within(pager).getByRole('button', { name: 'Older' }))
+
+    expect(await screen.findByText('04/09/2025')).toBeInTheDocument()
+    expect(screen.getByText('45 min')).toBeInTheDocument()
+    expect(within(pager).getByText('Showing 11–12 of 12')).toBeInTheDocument()
+    expect(within(pager).getByText('Page 2 of 2')).toBeInTheDocument()
+    expect(within(pager).getByRole('button', { name: 'Older' })).toBeDisabled()
+    expect(offsets).toContain('10')
+  })
+
+  it('copes with a page past the end', async () => {
+    server.use(
+      http.get('*/api/v1/sessions/', () => HttpResponse.json({ count: 3, next: null, previous: null, results: [] })),
+    )
+    renderApp(`/students/${sam.id}?page=5`)
+
+    expect(await screen.findByText('No sessions on this page')).toBeInTheDocument()
+    const pager = screen.getByRole('navigation', { name: 'Session pages' })
+    expect(within(pager).getByRole('button', { name: 'Newer' })).toBeEnabled()
   })
 
   it('saves changes, including the ILP link as a document id', async () => {

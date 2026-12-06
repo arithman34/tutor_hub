@@ -4,7 +4,7 @@
  * ['students', 'detail', id] one student. After a change, invalidating
  * ['students'] marks all of them stale, and whatever is on screen refetches.
  */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api, unwrap } from '../../api/client'
 import type { Student, StudentRequest } from '../../api/types'
@@ -14,7 +14,7 @@ export const studentKeys = {
   all: ['students'] as const,
   list: (q: string) => ['students', 'list', q] as const,
   detail: (id: string) => ['students', 'detail', id] as const,
-  sessions: (id: string) => ['students', 'detail', id, 'sessions'] as const,
+  sessions: (id: string, page: number) => ['students', 'detail', id, 'sessions', page] as const,
 }
 
 export function useStudents(q: string) {
@@ -31,11 +31,22 @@ export function useStudent(id: string) {
   })
 }
 
-export function useRecentSessions(studentId: string) {
+export const STUDENT_SESSIONS_PAGE_SIZE = 10
+
+/** One page of a student's sessions, newest first. `page` counts from 1. */
+export function useStudentSessions(studentId: string, page: number) {
   return useQuery({
-    queryKey: studentKeys.sessions(studentId),
+    queryKey: studentKeys.sessions(studentId, page),
     queryFn: async () =>
-      unwrap(await api.GET('/api/v1/sessions/', { params: { query: { student: studentId, limit: 10 } } })),
+      unwrap(
+        await api.GET('/api/v1/sessions/', {
+          params: {
+            query: { student: studentId, limit: STUDENT_SESSIONS_PAGE_SIZE, offset: (page - 1) * STUDENT_SESSIONS_PAGE_SIZE },
+          },
+        }),
+      ),
+    // Keep showing the current page while the next one loads, so the table doesn't jump.
+    placeholderData: keepPreviousData,
   })
 }
 
