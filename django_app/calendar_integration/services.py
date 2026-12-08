@@ -400,7 +400,15 @@ def calendar_session_items(user, period: str = "all", status: str = "all", q: st
         logger.exception("Fetching Google Calendar events failed for user %s", user.id)
         error = str(exc) or type(exc).__name__
 
-    logged_by_event = dict(Session.objects.filter(user=user, calendar_event_id__isnull=False).values_list("calendar_event_id", "id"))
+    logged = Session.objects.filter(user=user).values_list("id", "calendar_event_id", "student_id", "session_start_time")
+    logged_by_event, logged_by_slot = {}, {}
+    for session_id, event_id, student_id, start in logged:
+        if event_id:
+            logged_by_event[event_id] = session_id
+        # An event the session isn't linked to (say Zoom logged it before the
+        # event was booked, or the event was re-made) is still that lesson if
+        # it's the same student at the same time. Times are wall clock in UTC.
+        logged_by_slot.setdefault((student_id, start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")), session_id)
     zoom_outcomes = _zoom_outcomes(user)
 
     students = Student.objects.filter(user=user, is_active=True)
@@ -410,8 +418,10 @@ def calendar_session_items(user, period: str = "all", status: str = "all", q: st
     items = []
     for event in events:
         parsed = parse_event(event)
-        session_id = logged_by_event.get(parsed["event_id"])
         student = student_by_name.get(parsed["student_name"]) or student_by_first.get(parsed["student_name"])
+        session_id = logged_by_event.get(parsed["event_id"])
+        if session_id is None and student and parsed["start_time"]:
+            session_id = logged_by_slot.get((student.id, f"{parsed['date']}T{parsed['start_time']}"))
         items.append(
             {
                 **parsed,

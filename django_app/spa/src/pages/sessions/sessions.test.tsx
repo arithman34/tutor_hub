@@ -457,13 +457,13 @@ describe('session page', () => {
     expect(screen.queryByRole('button', { name: 'Save notes' })).not.toBeInTheDocument()
   })
 
-  it('has no separate Delete session button', async () => {
+  it('offers Delete session, not a Clear notes button that deletes', async () => {
     renderApp(`/sessions/${SESSION_ID}`)
-    expect(await screen.findByRole('button', { name: 'Clear notes' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Delete session' })).not.toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Delete session' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clear notes' })).not.toBeInTheDocument()
   })
 
-  it('clears a no-show after confirming', async () => {
+  it('deletes a no-show after confirming', async () => {
     let deleted = false
     server.use(
       http.get('*/api/v1/sessions/:id/', () => HttpResponse.json(session({ is_no_show: true }))),
@@ -474,24 +474,24 @@ describe('session page', () => {
     const user = userEvent.setup()
     renderApp(`/sessions/${SESSION_ID}`)
 
-    await user.click(await screen.findByRole('button', { name: 'Clear session' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete session' }))
 
-    expect(await screen.findByText('Session cleared. Its calendar event is back to Not logged.')).toBeInTheDocument()
+    expect(await screen.findByText('Session deleted. Its calendar event is back to Not logged.')).toBeInTheDocument()
     expect(deleted).toBe(true)
   })
 
-  it('says so when the clear fails', async () => {
+  it('says so when the delete fails', async () => {
     server.use(http.delete('*/api/v1/sessions/:id/', () => new HttpResponse(null, { status: 500 })))
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const user = userEvent.setup()
     renderApp(`/sessions/${SESSION_ID}`)
 
-    await user.click(await screen.findByRole('button', { name: 'Clear notes' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete session' }))
 
-    expect(await screen.findByText("Couldn't clear the session. Please try again.")).toBeInTheDocument()
+    expect(await screen.findByText("Couldn't delete the session. Please try again.")).toBeInTheDocument()
   })
 
-  it('clears the session after confirming, un-logging it', async () => {
+  it('deletes the session after confirming, un-logging it', async () => {
     let deleted = false
     let patched = false
     server.use(
@@ -503,24 +503,24 @@ describe('session page', () => {
     const user = userEvent.setup()
     renderApp(`/sessions/${SESSION_ID}`)
 
-    await user.click(await screen.findByRole('button', { name: 'Clear notes' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete session' }))
 
     expect(confirm.mock.calls[0]?.[0]).toMatch(/goes back to Not logged/)
     expect(await screen.findByRole('heading', { name: 'Sessions' })).toBeInTheDocument()
-    expect(await screen.findByText('Session cleared. Its calendar event is back to Not logged.')).toBeInTheDocument()
+    expect(await screen.findByText('Session deleted. Its calendar event is back to Not logged.')).toBeInTheDocument()
     expect(deleted).toBe(true)
     // The whole record goes, not just the note fields.
     expect(patched).toBe(false)
   })
 
-  it('keeps the session when the clear is cancelled', async () => {
+  it('keeps the session when the delete is cancelled', async () => {
     let deleted = false
     server.use(http.delete('*/api/v1/sessions/:id/', () => ((deleted = true), new HttpResponse(null, { status: 204 }))))
     vi.spyOn(window, 'confirm').mockReturnValue(false)
     const user = userEvent.setup()
     renderApp(`/sessions/${SESSION_ID}`)
 
-    await user.click(await screen.findByRole('button', { name: 'Clear notes' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete session' }))
 
     expect(screen.getByLabelText('Work covered')).toHaveValue('Fractions')
     expect(deleted).toBe(false)
