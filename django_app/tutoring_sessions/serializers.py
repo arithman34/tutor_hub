@@ -5,6 +5,7 @@ from rest_framework import serializers
 from accounts.ownership import OwnedPrimaryKeyRelatedField
 from students.models import Student
 
+from .duplicates import clashing_session
 from .models import Session
 
 
@@ -72,7 +73,32 @@ class SessionSerializer(serializers.ModelSerializer):
         end = attrs.get("session_end_time", getattr(self.instance, "session_end_time", None))
         if start and end and end <= start:
             raise serializers.ValidationError("session_end_time must be after session_start_time")
+        self._refuse_duplicate(attrs, start, end)
         return attrs
+
+    def _refuse_duplicate(self, attrs, start, end):
+        """One lesson, one session: refuse a second session for a lesson that's
+        already logged, say by Zoom, so it isn't billed twice."""
+        instance = self.instance
+        if instance is not None and not any(
+            name in attrs and attrs[name] != getattr(instance, name)
+            for name in ("student", "session_start_time", "session_end_time", "calendar_event_id")
+        ):
+            return  # An edit that doesn't move the session can't create a clash.
+
+        student = attrs.get("student", getattr(instance, "student", None))
+        event_id = attrs.get("calendar_event_id", getattr(instance, "calendar_event_id", None))
+        if not (student and start and end):
+            return
+        clash = clashing_session(
+            self.context["request"].user, student, start, end, event_id, exclude_id=getattr(instance, "id", None)
+        )
+        if clash:
+            raise serializers.ValidationError(
+                f"{student.first_name} {student.last_name} already has a session logged at "
+                f"{clash.session_start_time:%H:%M} on {clash.session_start_time:%d %b %Y}. "
+                "Open that session to change it instead of logging the lesson again."
+            )
 
 
 class ZoomSummarySerializer(serializers.Serializer):

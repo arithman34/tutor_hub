@@ -79,6 +79,30 @@ class CalendarSessionsTests(APITestCase):
         self.assertIsNone(response.json()["error"])
 
     @patch("calendar_integration.services.fetch_events")
+    def test_a_lesson_logged_without_its_event_still_shows_as_logged(self, mock_fetch):
+        # Zoom logged it before it was linked to the booking, so a "Log session"
+        # button here would log the lesson twice.
+        connect(self.user)
+        student = Student.objects.create(user=self.user, first_name="Sam", last_name="Smith")
+        start = (datetime.now(timezone.utc) - timedelta(days=1)).replace(minute=0, second=0, microsecond=0)
+        session = Session.objects.create(
+            user=self.user, student=student, session_date=start, session_start_time=start,
+            session_end_time=start + timedelta(hours=1), zoom_meeting_uuid="abc==",
+        )
+        mock_fetch.return_value = [
+            google_event("booked", "Sam Smith - Tuition", start),
+            google_event("other-student", "Alex Jones - Tuition", start),
+            google_event("later", "Sam Smith - Tuition", start + timedelta(hours=3)),
+        ]
+
+        items = {i["event_id"]: i for i in self.client.get(SESSIONS).json()["items"]}
+
+        self.assertTrue(items["booked"]["logged"])
+        self.assertEqual(items["booked"]["session_id"], str(session.id))
+        self.assertFalse(items["other-student"]["logged"])
+        self.assertFalse(items["later"]["logged"])
+
+    @patch("calendar_integration.services.fetch_events")
     def test_filters_by_status(self, mock_fetch):
         connect(self.user)
         mock_fetch.return_value = [google_event("e1", "Lesson", datetime.now(timezone.utc) - timedelta(days=1))]

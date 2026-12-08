@@ -6,7 +6,7 @@ import { Link, useNavigate, useParams } from 'react-router'
 import { ApiError } from '../../api/client'
 import type { Session, Student, ZoomNotes } from '../../api/types'
 import { applyServerErrors } from '../../components/formHelpers'
-import { ErrorMessage, Loading, PageHeader, buttonPrimary, buttonSecondary } from '../../components/ui'
+import { ErrorMessage, Loading, PageHeader, buttonDanger, buttonPrimary, buttonSecondary } from '../../components/ui'
 import { formatDate } from '../../format'
 import { useStudents } from '../students/queries'
 import { useDeleteSession, useSession, useUpdateSession } from './queries'
@@ -62,18 +62,18 @@ function SessionDetail({ session, students }: { session: Session; students: Stud
   // if it was), to save along with the notes it produced.
   const [parsedSummary, setParsedSummary] = useState<{ summary: string; meetingUuid: string | null } | null>(null)
 
-  // Clearing un-logs the lesson: the session (its notes, Zoom summary and
+  // Deleting un-logs the lesson: the session (its notes, Zoom summary and
   // billing) is removed, and its calendar event shows as Not logged again.
-  function clearSession() {
+  function deleteSession() {
     if (
       !window.confirm(
-        'Clear this session? Its notes and Zoom summary are deleted, it stops being billed, and its calendar event goes back to Not logged. This cannot be undone.',
+        'Delete this session? Its notes and Zoom summary are deleted, it stops being billed, and its calendar event goes back to Not logged. This cannot be undone.',
       )
     )
       return
     remove.mutate(undefined, {
       onSuccess: () =>
-        navigate('/sessions', { replace: true, state: { notice: 'Session cleared. Its calendar event is back to Not logged.' } }),
+        navigate('/sessions', { replace: true, state: { notice: 'Session deleted. Its calendar event is back to Not logged.' } }),
     })
   }
 
@@ -180,12 +180,12 @@ function SessionDetail({ session, students }: { session: Session; students: Stud
               {session.zoom_outcome_at && ` on ${formatDate(session.zoom_outcome_at)}`}.
             </p>
           )}
-          {remove.isError && <ErrorMessage>Couldn't clear the session. Please try again.</ErrorMessage>}
+          {remove.isError && <ErrorMessage>Couldn't delete the session. Please try again.</ErrorMessage>}
           {session.is_no_show ? (
             <div className="space-y-4">
               <p className="text-sm text-slate-400 italic">No notes recorded. The student did not attend.</p>
-              <button type="button" onClick={clearSession} disabled={remove.isPending} className={buttonSecondary}>
-                Clear session
+              <button type="button" onClick={deleteSession} disabled={remove.isPending} className={buttonDanger}>
+                Delete session
               </button>
             </div>
           ) : (
@@ -195,8 +195,8 @@ function SessionDetail({ session, students }: { session: Session; students: Stud
                 <button type="button" onClick={() => setZoomOpen((open) => !open)} aria-expanded={zoomOpen} className={buttonSecondary}>
                   {zoomOpen ? 'Hide Zoom summary' : 'Fill from Zoom summary'}
                 </button>
-                <button type="button" onClick={clearSession} disabled={remove.isPending} className={buttonSecondary}>
-                  Clear notes
+                <button type="button" onClick={deleteSession} disabled={remove.isPending} className={buttonDanger}>
+                  Delete session
                 </button>
               </div>
               {zoomOpen && <ZoomSummaryPanel sessionId={session.id} initialSummary={session.zoom_summary_raw ?? ''} onParsed={fillFromZoom} />}
